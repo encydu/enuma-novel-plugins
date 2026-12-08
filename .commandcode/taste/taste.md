@@ -1,0 +1,3 @@
+- Communicates in Bahasa Indonesia and prefers responses in the same language. Confidence: 0.8
+- Prefers comprehensive action over minimal fixes: applies all recommendations/findings ("install semua", "perbaiki semua") and wants the result done to the best possible standard. Confidence: 0.7
+- Prefers novels to show their full chapter list at once when opened, rather than splitting chapters across pages. Confidence: 0.7

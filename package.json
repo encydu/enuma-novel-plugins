@@ -1,0 +1,34 @@
+{
+  "name": "enuma-novel-plugins",
+  "version": "3.0.0",
+  "description": "Enuma Novel Plugins repository (LNReader v3.0.0+ Indonesian & custom sources)",
+  "type": "module",
+  "scripts": {
+    "build:compile": "npm run typecheck && npx tsc --project tsconfig.production.json",
+    "build:manifest": "node ./scripts/build-plugin-manifest.js",
+    "build:full": "npm run build:compile && npm run build:manifest",
+    "typecheck": "npx tsc --noEmit",
+    "test:plugin": "node ./scripts/test-plugin.mjs",
+    "test:smoke": "node ./scripts/smoke-test.mjs",
+    "serve:dev": "npm run build:full && npx serve -l 3000 --cors",
+    "format": "prettier --write \"./**/*.{js,mjs,ts}\"",
+    "format:check": "prettier --check \"./**/*.{js,mjs,ts}\""
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@noble/ciphers": "^2.1.1",
+    "terser": "^5.36.0",
+    "typescript": "^5.7.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "cheerio": "^1.0.0",
+    "dayjs": "^1.11.13",
+    "esbuild": "^0.25.3",
+    "htmlparser2": "^9.1.0",
+    "prettier": "^3.2.5",
+    "protobufjs": "^7.4.0",
+    "serve": "^14.2.4",
+    "urlencode": "^2.0.0"
+  }
+}

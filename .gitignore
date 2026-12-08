@@ -1,0 +1,11 @@
+node_modules
+.vscode
+.idea
+.env
+
+# Build outputs (published to the `plugins/v*` branch)
+.js
+.dist
+dist
+total.svg
+.DS_Store

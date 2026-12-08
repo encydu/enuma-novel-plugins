@@ -1,0 +1,49 @@
+name: Publish Plugins
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'plugins/**'
+      - 'public/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'tsconfig.production.json'
+      - '.github/workflows/publish-plugins.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: Build & Publish LNReader Plugins
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Dependencies
+        run: npm install --ignore-scripts
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Build & Publish to plugins/v3.0.0
+        run: |
+          chmod +x ./scripts/publish-plugins.sh
+          ./scripts/publish-plugins.sh
+        shell: bash
