@@ -96,7 +96,7 @@ class WTRLAB implements Plugin.PluginBase {
       type: 'Switch',
     },
     showModeNotice: {
-      value: true,
+      value: false,
       label: 'Show which translation was used at the top of each chapter',
       type: 'Switch',
     },
@@ -846,8 +846,12 @@ class WTRLAB implements Plugin.PluginBase {
       throw new Error(errorMsg);
     }
 
-    const translationTypes = this.translationModes;
     const cookie = this.sessionCookie;
+    const rawModes = this.translationModes;
+    const translationTypes =
+      !cookie && rawModes.includes('web') && rawModes.length > 1
+        ? rawModes.filter(m => m !== 'ai')
+        : rawModes;
 
     const attemptLog: string[] = [];
     let parsedJson;
@@ -936,7 +940,7 @@ class WTRLAB implements Plugin.PluginBase {
       break;
     }
 
-    const showNotice = storage.get<boolean>('showModeNotice') !== false;
+    const showNotice = storage.get<boolean>('showModeNotice') === true;
     let cookieState: string;
     if (!showNotice) {
       cookieState = cookie
@@ -1020,11 +1024,11 @@ class WTRLAB implements Plugin.PluginBase {
       usedType = `${usedType} + Google Translate (on-device)`;
     }
 
-    if (storage.get<boolean>('showModeNotice') !== false && usedType) {
+    if (showNotice && usedType) {
       htmlString += `<p><small>Translation: ${usedType} — ${cookieState}</small></p>`;
     }
 
-    if (attemptLog.length) {
+    if (showNotice && attemptLog.length) {
       htmlString += `<p style="color:darkred;"><small>Skipped: ${attemptLog.join(
         ' | ',
       )}</small></p>`;
