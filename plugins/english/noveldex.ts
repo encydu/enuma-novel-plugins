@@ -911,11 +911,31 @@ class Noveldex implements Plugin.PluginBase {
 
     if (!content?.trim()) throw new Error('noveldex: empty chapter');
 
-    // 4. Normalize
+    // 4. Normalize (convert Markdown/plain text chapters to HTML when no block tags exist)
+    const normalizedInput = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    if (!/<(?:p|div|h[1-6]|br|blockquote)\b/i.test(normalizedInput)) {
+      const mdToInlineHtml = (line: string) =>
+        line
+          .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+          .replace(/(?<!\*)\*([^*]+?)\*(?!\*)/g, '<em>$1</em>');
+      return normalizedInput
+        .split(/\n+/)
+        .map(line => line.trim())
+        .filter(Boolean)
+        .map(line => {
+          const hMatch = line.match(/^(#{1,6})\s+(.+)$/);
+          if (hMatch) {
+            const level = Math.min(hMatch[1].length, 4);
+            return `<h${level}>${mdToInlineHtml(hMatch[2].trim())}</h${level}>`;
+          }
+          if (/^[-*_]{3,}$/.test(line)) return '<hr>';
+          return `<p>${mdToInlineHtml(line)}</p>`;
+        })
+        .join('\n');
+    }
+
     return (
-      content
-        .replace(/\r\n/g, '\n')
-        .replace(/\r/g, '\n')
+      normalizedInput
         // Make NovelDex hosted images absolute.
         //   src="/uploads/..."  →  src="https://noveldex.io/uploads/..."
         .replace(/(<img\b[^>]*?\bsrc=")\/(?!\/)([^"]*")/gi, `$1${this.site}/$2`)
