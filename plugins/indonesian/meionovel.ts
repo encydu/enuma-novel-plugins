@@ -37,10 +37,29 @@ import {
  *   `kode: "diblokir"`); that is reported to the reader instead of an empty
  *   chapter.
  */
+const CHROME_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+const BROWSER_HEADERS: Record<string, string> = {
+  'User-Agent': CHROME_UA,
+  'Accept-Language': 'id-ID,id;q=0.9,en;q=0.8',
+};
+
+// The `/baca/*` endpoints reject a request that claims to be a browser (Mozilla
+// UA) but lacks the metadata a real browser always sends: they answer 403 with
+// `kode: "peramban"` ("read it in a browser, not a third-party app"). These are
+// the headers a browser puts on its own fetch/XHR.
+const XHR_HEADERS: Record<string, string> = {
+  ...BROWSER_HEADERS,
+  'Sec-Fetch-Dest': 'empty',
+  'Sec-Fetch-Mode': 'cors',
+  'Sec-Fetch-Site': 'same-origin',
+};
+
 class MeioNovel implements Plugin.PagePlugin {
   id = 'meionovel';
   name = 'MeioNovel';
-  version = '3.0.3';
+  version = '3.0.5';
   icon = 'src/id/meionovel/icon.png?v=4';
   site = 'https://meionovels.com/';
   private cookies: Record<string, string> = {};
@@ -104,6 +123,19 @@ class MeioNovel implements Plugin.PagePlugin {
           ' Wait a while, then open the site in WebView and try again.',
       });
     }
+    // The site refuses requests it thinks come from a non-browser app, even
+    // with browser headers. Say so plainly instead of a generic network error.
+    if (data?.kode === 'peramban') {
+      throw createPluginError(PluginError.AuthRequired, {
+        status: 403,
+        url,
+        message:
+          (typeof data.pesan === 'string'
+            ? data.pesan
+            : 'MeioNovel only serves this content to a browser.') +
+          ' Open the site in WebView.',
+      });
+    }
     return data;
   }
 
@@ -119,11 +151,12 @@ class MeioNovel implements Plugin.PagePlugin {
     url: string,
     notFoundCode: PluginErrorCode,
   ): Promise<string> {
+    const headers: Record<string, string> = { ...BROWSER_HEADERS };
     const cookie = this.cookieHeader();
-    const res = await fetchApi(
-      url,
-      cookie ? { headers: { Cookie: cookie } } : undefined,
-    );
+    if (cookie) {
+      headers.Cookie = cookie;
+    }
+    const res = await fetchApi(url, { headers });
     this.captureCookies(res);
     const html = await res.text();
     // The Cloudflare check answers 403: report it as "open in WebView".
@@ -142,6 +175,7 @@ class MeioNovel implements Plugin.PagePlugin {
   ): Promise<Record<string, unknown>> {
     const cookie = this.cookieHeader();
     const headers: Record<string, string> = {
+      ...XHR_HEADERS,
       'Content-Type': 'application/json',
       'Accept': 'application/json',
       'X-CSRF-TOKEN': csrf,

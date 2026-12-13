@@ -18,8 +18,58 @@ const CHAPTER_CONTENT_SELECTORS = [
   '.entry-content',
 ];
 
+// Hermes has no atob/TextDecoder, so base64 and UTF-8 are decoded by hand.
+const BASE64_CHARS =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function base64ToBytes(input: string): number[] {
+  const clean = input.replace(/[^A-Za-z0-9+/]/g, '');
+  const bytes: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const char of clean) {
+    buffer = ((buffer << 6) | BASE64_CHARS.indexOf(char)) & 0xffffff;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 0xff);
+    }
+  }
+  return bytes;
+}
+function utf8Decode(bytes: number[]): string {
+  let out = '';
+  let i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i++];
+    let cp: number;
+    if (b < 0x80) {
+      cp = b;
+    } else if (b >= 0xf0) {
+      cp =
+        ((b & 0x07) << 18) |
+        ((bytes[i++] & 0x3f) << 12) |
+        ((bytes[i++] & 0x3f) << 6) |
+        (bytes[i++] & 0x3f);
+    } else if (b >= 0xe0) {
+      cp =
+        ((b & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f);
+    } else {
+      cp = ((b & 0x1f) << 6) | (bytes[i++] & 0x3f);
+    }
+    if (cp > 0xffff) {
+      cp -= 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    } else {
+      out += String.fromCharCode(cp);
+    }
+  }
+  return out;
+}
+
 // Promo paragraph the site injects into chapter bodies; rewordings only need updating here.
 const PROMO_TEXT = 'Baca novel lain di sakuranovel';
+// Trailing site watermark, e.g. "——–Sakuranovel.id——–".
+const WATERMARK_RE = /^[\s\-–—]*sakuranovel\.id[\s\-–—]*$/i;
 
 // Oxygen Builder layouts do not always render `.entry-content`, so fall back
 // to the block holding the most paragraph text and the least link text. Ties
@@ -65,7 +115,7 @@ class SakuraNovel implements Plugin.PluginBase {
   name = 'SakuraNovel';
   icon = 'src/id/sakuranovel/icon.png?v=4';
   site = 'https://sakuranovel.id/';
-  version = '1.1.2';
+  version = '1.1.3';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: {
       Referer: this.site,
@@ -153,7 +203,8 @@ class SakuraNovel implements Plugin.PluginBase {
       const result = await fetchViaWebview(url, {
         // `article` also matches the theme sidebar, so it can resolve while
         // the challenge is still rendering; give the page time to settle.
-        waitForSelector: 'article, .entry-content, .series-synops',
+        waitForSelector:
+          '#chapter-content, #chapter-reader, article, .entry-content, .series-synops',
         timeoutMs: 45000,
         settleMs: 2500,
         userAgent: WEBVIEW_USER_AGENT,
@@ -310,6 +361,30 @@ class SakuraNovel implements Plugin.PluginBase {
       loadedCheerio(
         'script, style, ins, noscript, nav, header, footer, aside, form',
       ).remove();
+      // Live chapter pages embed the body as base64 in
+      // `#chapter-content[data-content]`; the classic selectors below do not
+      // match the current markup.
+      const base64Content =
+        loadedCheerio('#chapter-content').attr('data-content');
+      if (base64Content) {
+        const decoded = utf8Decode(base64ToBytes(base64Content));
+        if (decoded.trim()) {
+          const frag = parseHTML(decoded);
+          const paragraphs = frag('p')
+            .map((i, el) => {
+              const para = frag(el);
+              const text = para.text();
+              if (text.includes(PROMO_TEXT) || WATERMARK_RE.test(text.trim()))
+                return '';
+              return para.toString();
+            })
+            .get()
+            .join('');
+          if (paragraphs.trim()) {
+            return sanitizeHtml(paragraphs, { baseUrl: url });
+          }
+        }
+      }
       for (const selector of CHAPTER_CONTENT_SELECTORS) {
         const content = loadedCheerio(selector).first();
         if (!content.length) continue;

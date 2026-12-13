@@ -1,4 +1,4 @@
-import { fetchApi } from '@libs/fetch';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { sanitizeContent } from '@libs/sanitize';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { Plugin } from '@/types/plugin';
@@ -11,6 +11,7 @@ import {
   assertNoChallenge,
   checkResponse,
   createPluginError,
+  isChallengeHtml,
   type PluginErrorCode,
 } from '@libs/pluginError';
 
@@ -22,12 +23,18 @@ const WEEK_REGEX = /minggu|week/i;
 const MONTH_REGEX = /bulan|month/i;
 const YEAR_REGEX = /tahun|year/i;
 
+// Cloudflare treats the app's default WebView UA more harshly than a
+// regular Chrome Android UA, so the hidden WebView presents the latter.
+const WEBVIEW_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
 class WBNovelPlugin implements Plugin.PluginBase {
   id = 'wbnovel';
   name = 'WBNovel';
   icon = 'src/id/wbnovel/icon.png?v=4';
   site = 'https://wbnovel.com/';
-  version = '2.4.5';
+  version = '2.6.0';
 
   private dateCache = new Map<string, string>();
 
@@ -35,11 +42,43 @@ class WBNovelPlugin implements Plugin.PluginBase {
     url: string,
     options?: { search?: boolean; notFoundCode?: PluginErrorCode },
   ): Promise<CheerioAPI> {
-    const res = await fetchApi(url);
-    const text = await res.text();
-    assertNoChallenge(text, url, res.url);
-    checkResponse(res, options);
-    return parseHTML(text);
+    try {
+      const res = await fetchApi(url);
+      const text = await res.text();
+      assertNoChallenge(text, url, res.url);
+      checkResponse(res, options);
+      return parseHTML(text);
+    } catch (error) {
+      const code = (error as { code?: PluginErrorCode }).code;
+      if (code === PluginError.Captcha || code === PluginError.Cloudflare) {
+        const html = await this.fetchViaWebview(url);
+        if (html) {
+          assertNoChallenge(html, url, url);
+          return parseHTML(html);
+        }
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The hidden WebView never completes an interactive challenge on its own;
+   * once the user passes it once, the app shares those cookies with fetchApi.
+   */
+  private async fetchViaWebview(url: string): Promise<string | undefined> {
+    try {
+      const result = await fetchViaWebview(url, {
+        waitForSelector:
+          '.page-item-detail, .post-title, .wp-manga-chapter, .text-left, .entry-content',
+        timeoutMs: 45000,
+        settleMs: 2500,
+        userAgent: WEBVIEW_USER_AGENT,
+      });
+      if (result.html && !isChallengeHtml(result.html)) return result.html;
+      return undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private extractCover(image: Cheerio<AnyNode>): string | undefined {

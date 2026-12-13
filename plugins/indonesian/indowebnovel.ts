@@ -5,13 +5,20 @@ import { sanitizeContent } from '@libs/sanitize';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters, FilterTypes } from '@libs/filterInputs';
+import {
+  PluginError,
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  type PluginErrorCode,
+} from '@libs/pluginError';
 
 class IndoWebNovel implements Plugin.PluginBase {
   id = 'IDWN.id';
   name = 'IndoWebNovel';
   icon = 'src/id/indowebnovel/icon.png?v=4';
   site = 'https://indowebnovel.id/';
-  version = '1.3.6';
+  version = '1.3.7';
 
   private headers = {
     'User-Agent':
@@ -22,14 +29,15 @@ class IndoWebNovel implements Plugin.PluginBase {
     Referer: 'https://indowebnovel.id/',
   };
 
-  private async fetchPage(url: string) {
+  private async fetchPage(
+    url: string,
+    options?: { search?: boolean; notFoundCode?: PluginErrorCode },
+  ): Promise<string> {
     const res = await fetchApi(url, { headers: this.headers });
-    if (!res.ok) {
-      throw Object.assign(new Error('Request failed: ' + res.status), {
-        status: res.status,
-      });
-    }
-    return res.text();
+    const html = await res.text();
+    assertNoChallenge(html, url, res.url);
+    checkResponse(res, options);
+    return html;
   }
 
   parseNovels(loadedCheerio: CheerioAPI) {
@@ -103,7 +111,9 @@ class IndoWebNovel implements Plugin.PluginBase {
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const body = await this.fetchPage(this.site + novelPath);
+    const body = await this.fetchPage(this.site + novelPath, {
+      notFoundCode: PluginError.NovelNotFound,
+    });
 
     const loadedCheerio = parseHTML(body);
     loadedCheerio('.series-synops div').remove();
@@ -168,7 +178,9 @@ class IndoWebNovel implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const body = await this.fetchPage(this.site + chapterPath);
+    const body = await this.fetchPage(this.site + chapterPath, {
+      notFoundCode: PluginError.ChapterNotFound,
+    });
 
     // The site wraps stray story phrases in angle brackets as an anti-scrape
     // measure (e.g. `<Lindungi Kekaisaran>`). Left alone, those pseudo-tags
@@ -375,6 +387,18 @@ class IndoWebNovel implements Plugin.PluginBase {
       );
     }
 
+    // The site stores the story inside `<div id="chapterhidden"
+    // class="hidden">` and reveals it with its own script. The LNReader
+    // reader stylesheet treats `.hidden` as `visibility: hidden`, so the
+    // chapter would open completely blank. Drop the site-only class and
+    // the `hidden` attribute from the body (and the host itself) before
+    // sanitization, which also discards `[hidden]` elements.
+    chapter.removeClass('hidden').removeAttr('hidden');
+    chapter.find('.hidden, [hidden]').each((_, el) => {
+      const node = loadedCheerio(el);
+      node.removeClass('hidden').removeAttr('hidden');
+    });
+
     // Shared sanitization: hidden elements, rogue tags, decoy divs, unsafe
     // attributes and invalid XML characters are all removed here
     // (see @libs/sanitize).
@@ -404,7 +428,7 @@ class IndoWebNovel implements Plugin.PluginBase {
     */
     const link =
       this.site + `page/${page}/?s=${encodeURIComponent(searchTerm.trim())}`;
-    const body = await this.fetchPage(link);
+    const body = await this.fetchPage(link, { search: true });
 
     const loadedCheerio = parseHTML(body);
     return this.parseNovels(loadedCheerio);

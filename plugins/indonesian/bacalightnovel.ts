@@ -1,6 +1,5 @@
 import { load } from 'cheerio';
-import { Parser } from 'htmlparser2';
-import { fetchApi } from '@libs/fetch';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { sanitizeContent } from '@libs/sanitize';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
@@ -10,20 +9,70 @@ import {
   assertNoChallenge,
   checkResponse,
   createPluginError,
+  isChallengeHtml,
   type PluginErrorCode,
 } from '@libs/pluginError';
+
+// Cloudflare treats the app's default WebView UA more harshly than a
+// regular Chrome Android UA, so the hidden WebView presents the latter.
+const WEBVIEW_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 class BacaLightNovelPlugin implements Plugin.PluginBase {
   id = 'bacalightnovel';
   name = 'Baca Light Novel';
   icon = 'src/id/bacalightnovel/icon.png?v=4';
   site = 'https://bacalightnovel.co/';
-  version = '1.1.17';
+  version = '1.3.0';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: {
       Referer: this.site,
     },
   };
+
+  private async fetchHtml(
+    url: string,
+    options?: { search?: boolean; notFoundCode?: PluginErrorCode },
+  ): Promise<string> {
+    try {
+      const result = await fetchApi(url);
+      const body = await result.text();
+      assertNoChallenge(body, url, result.url);
+      checkResponse(result, options);
+      return body;
+    } catch (error) {
+      const code = (error as { code?: PluginErrorCode }).code;
+      if (code === PluginError.Captcha || code === PluginError.Cloudflare) {
+        const html = await this.fetchViaWebview(url);
+        if (html) {
+          assertNoChallenge(html, url, url);
+          return html;
+        }
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The hidden WebView never completes an interactive challenge on its own;
+   * once the user passes it once, the app shares those cookies with fetchApi.
+   */
+  private async fetchViaWebview(url: string): Promise<string | undefined> {
+    try {
+      const result = await fetchViaWebview(url, {
+        waitForSelector:
+          'article, .eplister, .spe, .serl, .sertostat, .ts-post-image',
+        timeoutMs: 45000,
+        settleMs: 2500,
+        userAgent: WEBVIEW_USER_AGENT,
+      });
+      if (result.html && !isChallengeHtml(result.html)) return result.html;
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
 
   private async resolveCoverAsDataUri(url: string): Promise<string> {
     if (!url || !url.startsWith('http') || url.startsWith('data:')) return url;
@@ -83,11 +132,7 @@ class BacaLightNovelPlugin implements Plugin.PluginBase {
     url: string,
     options?: { search?: boolean; notFoundCode?: PluginErrorCode },
   ): Promise<string> {
-    const res = await fetchApi(url);
-    const html = await res.text();
-    assertNoChallenge(html, url, res.url);
-    checkResponse(res, options);
-    return html;
+    return this.fetchHtml(url, options);
   }
 
   private extractCover(
@@ -187,224 +232,214 @@ class BacaLightNovelPlugin implements Plugin.PluginBase {
       notFoundCode: PluginError.NovelNotFound,
     });
 
+    const $ = load(html);
     const novel: Plugin.SourceNovel = {
       path: novelPath,
       name: '',
+      cover: '',
       genres: '',
       summary: '',
       author: '',
       artist: '',
-      status: '',
+      status: NovelStatus.Unknown,
       chapters: [],
     };
 
-    let isParsingGenres = false;
-    let isReadingGenre = false;
-    let isReadingSummary = 0;
-    let isParsingInfo = false;
-    let isReadingInfo = false;
-    let isReadingAuthor = false;
-    let isReadingArtist = false;
-    let isReadingStatus = false;
-    let isParsingChapterList = false;
-    let isReadingChapter = false;
-    let isReadingChapterInfo = 0;
-    let isPaidChapter = false;
-    let hasLockItemOnChapterNum = false;
-    const chapters: Plugin.ChapterItem[] = [];
-    let tempChapter = {} as Plugin.ChapterItem;
+    // --- Cover & Name (multiple fallback selectors) ---
+    const postImage = $('.ts-post-image').first();
+    if (postImage.length) {
+      novel.name = postImage.attr('title') || '';
+      const coverSrc =
+        postImage.attr('data-lazy-src') ||
+        postImage.attr('data-src') ||
+        postImage.attr('src') ||
+        '';
+      if (coverSrc && !coverSrc.startsWith('data:')) {
+        novel.cover = coverSrc.startsWith('//')
+          ? `https:${coverSrc}`
+          : coverSrc.startsWith('http')
+            ? coverSrc
+            : `${this.site}${coverSrc.replace(/^\/+/, '')}`;
+      }
+    }
+    // Fallback: try other common selectors
+    if (!novel.name)
+      novel.name = $('h1.entry-title, h1.post-title, .post-title h1')
+        .first()
+        .text()
+        .trim();
+    if (!novel.cover) {
+      const img = $(
+        '.novel-cover img, .post-thumbnail img, .ts-post-image img',
+      ).first();
+      const src =
+        img.attr('data-lazy-src') ||
+        img.attr('data-src') ||
+        img.attr('src') ||
+        '';
+      if (src) novel.cover = src.startsWith('//') ? `https:${src}` : src;
+    }
 
-    const parser = new Parser({
-      onopentag: (name, attribs) => {
-        if (!novel.cover && attribs['class']?.includes('ts-post-image')) {
-          novel.name = attribs['title'] || '';
-          const candidate =
-            attribs['data-lazy-src'] || attribs['data-src'] || attribs['src'];
-          if (candidate && !candidate.startsWith('data:')) {
-            novel.cover = candidate.startsWith('//')
-              ? `https:${candidate}`
-              : candidate;
-          }
-        } else if (
-          attribs['class'] === 'genxed' ||
-          attribs['class'] === 'sertogenre'
-        ) {
-          isParsingGenres = true;
-        } else if (isParsingGenres && name === 'a') {
-          isReadingGenre = true;
-        } else if (
-          name === 'div' &&
-          (attribs['class'] === 'entry-content' ||
-            attribs['itemprop'] === 'description')
-        ) {
-          isReadingSummary++;
-        } else if (attribs['class'] === 'spe' || attribs['class'] === 'serl') {
-          isParsingInfo = true;
-        } else if (isParsingInfo && name === 'span') {
-          isReadingInfo = true;
-        } else if (name === 'div' && attribs['class'] === 'sertostat') {
-          isParsingInfo = true;
-          isReadingInfo = true;
-          isReadingStatus = true;
-        } else if (attribs['class'] && attribs['class'].includes('eplister')) {
-          isParsingChapterList = true;
-        } else if (isParsingChapterList && name === 'li') {
-          isReadingChapter = true;
-        } else if (isReadingChapter) {
-          if (name === 'a' && tempChapter.path === undefined) {
-            tempChapter.path = (attribs['href'] || '')
-              .replace(this.site, '')
-              .trim();
-          } else if (attribs['class'] === 'epl-num') {
-            isReadingChapterInfo = 1;
-          } else if (attribs['class'] === 'epl-title') {
-            isReadingChapterInfo = 2;
-          } else if (attribs['class'] === 'epl-date') {
-            isReadingChapterInfo = 3;
-          } else if (attribs['class'] === 'epl-price') {
-            isReadingChapterInfo = 4;
-          }
-        } else if (isReadingSummary && (name === 'div' || name === 'script')) {
-          isReadingSummary++;
-        }
-      },
-      ontext: data => {
-        if (isParsingGenres) {
-          if (isReadingGenre) {
-            novel.genres += data + ', ';
-          }
-        } else if (isReadingSummary === 1 && data.trim()) {
-          novel.summary += data;
-        } else if (isParsingInfo) {
-          if (isReadingInfo) {
-            const detailName = data.toLowerCase().replace(':', '').trim();
+    // --- Genres (tolerant to class variations) ---
+    const genreLinks = $(
+      '.genxed a, .sertogenre a, .genres a, .post-genres a, [class*="genre"] a',
+    )
+      .map((_, el) => $(el).text().trim())
+      .get()
+      .filter(Boolean);
+    novel.genres = genreLinks.join(', ');
 
-            if (isReadingAuthor) {
-              novel.author += data || 'Unknown';
-            } else if (isReadingArtist) {
-              novel.artist += data || 'Unknown';
-            } else if (isReadingStatus) {
-              switch (detailName) {
-                case 'completed':
-                case 'tamat':
-                  novel.status = NovelStatus.Completed;
-                  break;
-                case 'ongoing':
-                  novel.status = NovelStatus.Ongoing;
-                  break;
-                case 'hiatus':
-                  novel.status = NovelStatus.OnHiatus;
-                  break;
-                default:
-                  novel.status = NovelStatus.Unknown;
-                  break;
-              }
-            }
+    // --- Summary ---
+    const summaryEl = $(
+      '.entry-content[itemprop="description"], .entry-content, [itemprop="description"], .synopsis, .summary, .description',
+    ).first();
+    if (summaryEl.length) {
+      // Remove script/style/promo elements
+      summaryEl
+        .find(
+          'script, style, .adsbygoogle, ins.adsbygoogle, .sharedaddy, .sd-sharing',
+        )
+        .remove();
+      novel.summary = summaryEl.text().replace(/\s+/g, ' ').trim();
+    }
 
-            switch (detailName) {
-              case 'author':
-              case 'penulis':
-                isReadingAuthor = true;
-                break;
-              case 'status':
-                isReadingStatus = true;
-                break;
-              case 'artist':
-                isReadingArtist = true;
-                break;
-            }
-          }
-        } else if (isParsingChapterList && isReadingChapter) {
-          if (isReadingChapterInfo === 1) {
-            if (data.includes('🔒')) {
-              isPaidChapter = true;
-              hasLockItemOnChapterNum = true;
-            } else if (hasLockItemOnChapterNum) {
-              isPaidChapter = false;
-            }
-            extractChapterNumber(data, tempChapter);
-          } else if (isReadingChapterInfo === 2) {
-            const escapedName = novel.name.replace(
-              /[.*+?^${}()|[\]\\]/g,
-              '\\$&',
-            );
-            tempChapter.name =
-              data.match(RegExp(`^${escapedName}\\s*(.+)`))?.[1]?.trim() ||
-              data.trim();
-            if (!tempChapter.chapterNumber) {
-              extractChapterNumber(data, tempChapter);
-            }
-          } else if (isReadingChapterInfo === 3) {
-            tempChapter.releaseTime = data;
-          } else if (isReadingChapterInfo === 4) {
-            const detailName = data.toLowerCase().trim();
-            isPaidChapter = detailName !== 'free' && detailName !== '';
-          }
-        }
-      },
-      onclosetag: name => {
-        if (isParsingGenres) {
-          if (isReadingGenre) {
-            isReadingGenre = false;
-          } else {
-            isParsingGenres = false;
-            novel.genres = novel.genres?.slice(0, -2);
-          }
-        } else if (isReadingSummary) {
-          if (name === 'p') {
-            novel.summary += '\n\n';
-          } else if (name === 'br') {
-            novel.summary += '\n';
-          } else if (name === 'div' || name === 'script') {
-            isReadingSummary--;
-          }
-        } else if (isParsingInfo) {
-          if (isReadingInfo) {
-            if (name === 'span') {
-              isReadingInfo = false;
-              if (isReadingAuthor && novel.author) {
-                isReadingAuthor = false;
-              } else if (isReadingArtist && novel.artist) {
-                isReadingArtist = false;
-              } else if (isReadingStatus && novel.status !== '') {
-                isReadingStatus = false;
-              }
-            }
-          } else if (name === 'div') {
-            isParsingInfo = false;
-            novel.author = novel.author?.trim();
-            novel.artist = novel.artist?.trim();
-          }
-        } else if (isParsingChapterList) {
-          if (isReadingChapter) {
-            if (isReadingChapterInfo >= 1 && isReadingChapterInfo <= 4) {
-              isReadingChapterInfo = 0;
-            } else if (name === 'li') {
-              isReadingChapter = false;
-              if (!tempChapter.chapterNumber) tempChapter.chapterNumber = 0;
-              if (isPaidChapter) tempChapter.name = '🔒 ' + tempChapter.name;
-              chapters.push(tempChapter);
-              tempChapter = {} as Plugin.ChapterItem;
-            }
-          } else if (name === 'ul') {
-            isParsingChapterList = false;
-          }
-        }
-      },
+    // --- Info (Author, Artist, Status) ---
+    // Try .spe, .serl, .sertostat, .post-info, .novel-info, .info-content
+    const infoContainers = $(
+      '.spe, .serl, .sertostat, .post-info .info, .novel-info .info, .info-content .info, [class*="info"] span, [class*="detail"] span',
+    );
+    infoContainers.each((_, el) => {
+      const $el = $(el);
+      const text = $el.text().trim();
+      const lower = text.toLowerCase();
+
+      // Look for label:value pattern
+      if (lower.includes('author') || lower.includes('penulis')) {
+        const val = text.replace(/^(author|penulis)\s*:?\s*/i, '').trim();
+        if (val) novel.author = val;
+      } else if (lower.includes('artist') || lower.includes('illustrator')) {
+        const val = text.replace(/^(artist|illustrator)\s*:?\s*/i, '').trim();
+        if (val) novel.artist = val;
+      } else if (
+        lower.includes('status') ||
+        lower.match(/^(ongoing|completed|tamat|hiatus)$/i)
+      ) {
+        const val = text
+          .replace(/^status\s*:?\s*/i, '')
+          .trim()
+          .toLowerCase();
+        if (val === 'completed' || val === 'tamat')
+          novel.status = NovelStatus.Completed;
+        else if (val === 'ongoing') novel.status = NovelStatus.Ongoing;
+        else if (val === 'hiatus') novel.status = NovelStatus.OnHiatus;
+      }
     });
 
-    parser.write(html);
-    parser.end();
+    // Also check for structured data: .spe span, .serl span
+    $('.spe span, .serl span, .sertostat span').each((_, el) => {
+      const $span = $(el);
+      const label = $span.prev().text().toLowerCase().trim();
+      const value = $span.text().trim();
+      if (!value) return;
+      if (label.includes('author') || label.includes('penulis'))
+        novel.author = value;
+      else if (label.includes('artist') || label.includes('illustrator'))
+        novel.artist = value;
+      else if (label.includes('status')) {
+        const v = value.toLowerCase();
+        if (v === 'completed' || v === 'tamat')
+          novel.status = NovelStatus.Completed;
+        else if (v === 'ongoing') novel.status = NovelStatus.Ongoing;
+        else if (v === 'hiatus') novel.status = NovelStatus.OnHiatus;
+      }
+    });
+
+    // --- Chapter List ---
+    const chapters: Plugin.ChapterItem[] = [];
+    $(
+      '.eplister li, .chapter-list li, .chapters li, [class*="chapter"] li',
+    ).each((_, el) => {
+      const $li = $(el);
+      const link = $li.find('a').first();
+      const href = link.attr('href');
+      if (!href) return;
+
+      const path = href.replace(this.site, '').trim();
+
+      // Chapter number from .epl-num or text
+      let chapterNumber: number | undefined;
+      const numText = $li
+        .find('.epl-num, .chap-num, .chapter-number, [class*="num"]')
+        .first()
+        .text()
+        .trim();
+      const numMatch = numText.match(/(\d+)/);
+      if (numMatch) chapterNumber = parseInt(numMatch[1], 10);
+
+      // Chapter title from .epl-title or link text
+      let title = $li
+        .find('.epl-title, .chap-title, .chapter-title, [class*="title"]')
+        .first()
+        .text()
+        .trim();
+      if (!title) title = link.text().trim();
+
+      // Clean title: remove novel name prefix if present
+      if (novel.name && title.startsWith(novel.name)) {
+        title = title.slice(novel.name.length).trim();
+      }
+      title = title.replace(/^[-:]\s*/, '').trim();
+
+      // If still no title, construct from number
+      if (!title && chapterNumber) title = `Chapter ${chapterNumber}`;
+
+      // Release date
+      let releaseTime: string | undefined;
+      const dateText = $li
+        .find('.epl-date, .chap-date, .chapter-date, [class*="date"]')
+        .first()
+        .text()
+        .trim();
+      if (dateText) {
+        const parsed = new Date(dateText);
+        if (!isNaN(parsed.getTime())) {
+          releaseTime = parsed.toISOString();
+        }
+      }
+
+      // Paid chapter check
+      const priceText = $li
+        .find('.epl-price, .chap-price, .chapter-price, [class*="price"]')
+        .first()
+        .text()
+        .trim()
+        .toLowerCase();
+      const isPaid = priceText && priceText !== 'free' && priceText !== '';
+      if (isPaid) title = '🔒 ' + title;
+
+      chapters.push({
+        name: title || `Chapter ${chapterNumber || chapters.length + 1}`,
+        path,
+        chapterNumber,
+        releaseTime,
+      });
+    });
 
     if (chapters.length) {
-      chapters.reverse();
+      // Reverse if newest first (site typically lists newest first)
+      const firstNum = chapters[0].chapterNumber;
+      const lastNum = chapters[chapters.length - 1].chapterNumber;
+      if (firstNum && lastNum && firstNum > lastNum) {
+        chapters.reverse();
+      }
       novel.chapters = chapters;
     }
 
+    // Resolve cover to data URI
     if (novel.cover && novel.cover.startsWith('http')) {
       novel.cover = await this.resolveCoverAsDataUri(novel.cover);
     }
-    novel.summary = novel.summary?.trim();
+
     return novel;
   }
 
@@ -536,13 +571,6 @@ class BacaLightNovelPlugin implements Plugin.PluginBase {
       ],
     },
   } satisfies Filters;
-}
-
-function extractChapterNumber(data: string, tempChapter: Plugin.ChapterItem) {
-  const tempChapterNumber = data.match(/(\d+)$/);
-  if (tempChapterNumber && tempChapterNumber[0]) {
-    tempChapter.chapterNumber = parseInt(tempChapterNumber[0], 10);
-  }
 }
 
 export default new BacaLightNovelPlugin();

@@ -90,9 +90,20 @@ const makeInit = async (init?: FetchInit) => {
   return init;
 };
 
+// Retry once on a transport-level failure (DNS/connect/reset). HTTP error
+// statuses are returned untouched so callers keep their own handling.
+const fetchRetry = async (url: string, init?: FetchInit) => {
+  try {
+    return await fetch(url, init as RequestInit);
+  } catch (error) {
+    if ((init?.signal as AbortSignal | undefined)?.aborted) throw error;
+    return await fetch(url, init as RequestInit);
+  }
+};
+
 export async function fetchApi(url: string, init?: FetchInit) {
   init = await makeInit(init);
-  return await fetch(url, init as RequestInit);
+  return await fetchRetry(url, init);
 }
 
 export const fetchFile = async function (url: string, init?: FetchInit) {

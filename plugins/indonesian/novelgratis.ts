@@ -1,5 +1,5 @@
 import { CheerioAPI, load as parseHTML } from 'cheerio';
-import { fetchApi } from '@libs/fetch';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { sanitizeContent } from '@libs/sanitize';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
@@ -9,11 +9,18 @@ import {
   assertNoChallenge,
   checkResponse,
   createPluginError,
+  isChallengeHtml,
   type PluginErrorCode,
 } from '@libs/pluginError';
 
 const SITE = 'https://novelgratis.com';
 const PER_PAGE = 100;
+
+// Cloudflare treats the app's default WebView UA more harshly than a
+// regular Chrome Android UA, so the hidden WebView presents the latter.
+const WEBVIEW_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 const collapse = (text: string) => text.replace(/\s+/g, ' ').trim();
 
@@ -32,7 +39,7 @@ class NovelGratisPlugin implements Plugin.PluginBase {
   name = 'NovelGratis';
   icon = 'src/id/novelgratis/icon.png?v=4';
   site = `${SITE}/`;
-  version = '1.0.1';
+  version = '1.0.2';
 
   private async fetchHtml(
     url: string,
@@ -40,15 +47,47 @@ class NovelGratisPlugin implements Plugin.PluginBase {
   ): Promise<string> {
     // The site intermittently answers 503 "Sedang Sibuk" under load.
     for (let attempt = 1; ; attempt++) {
-      const res = await fetchApi(url);
-      const html = await res.text();
-      if (res.status === 503 && attempt < 2) {
-        await new Promise(resolve => setTimeout(resolve, 1200));
-        continue;
+      try {
+        const res = await fetchApi(url);
+        const html = await res.text();
+        if (res.status === 503 && attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          continue;
+        }
+        assertNoChallenge(html, url, res.url);
+        checkResponse(res, options);
+        return html;
+      } catch (error) {
+        const code = (error as { code?: PluginErrorCode }).code;
+        if (code === PluginError.Captcha || code === PluginError.Cloudflare) {
+          const html = await this.fetchViaWebview(url);
+          if (html) {
+            assertNoChallenge(html, url, url);
+            return html;
+          }
+        }
+        throw error;
       }
-      assertNoChallenge(html, url, res.url);
-      checkResponse(res, options);
-      return html;
+    }
+  }
+
+  /**
+   * The hidden WebView never completes an interactive challenge on its own;
+   * once the user passes it once, the app shares those cookies with fetchApi.
+   */
+  private async fetchViaWebview(url: string): Promise<string | undefined> {
+    try {
+      const result = await fetchViaWebview(url, {
+        waitForSelector:
+          'article.reader-fallback, .novel-detail-info, .chapter-list, .novel-grid',
+        timeoutMs: 45000,
+        settleMs: 2500,
+        userAgent: WEBVIEW_USER_AGENT,
+      });
+      if (result.html && !isChallengeHtml(result.html)) return result.html;
+      return undefined;
+    } catch {
+      return undefined;
     }
   }
 

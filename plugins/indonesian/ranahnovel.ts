@@ -25,12 +25,16 @@ const SORT_URLS: Record<string, string> = {
 /** Collapses the source's stray newlines and repeated spaces. */
 const collapse = (text: string) => text.replace(/\s+/g, ' ').trim();
 
+/** MTL response contains paragraphs with zero-width chars; strip them. */
+const cleanMtlText = (text: string) =>
+  text.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').trim();
+
 class RanahNovelPlugin implements Plugin.PluginBase {
   id = 'ranahnovel';
   name = 'RanahNovel';
   icon = 'src/id/ranahnovel/icon.png?v=4';
   site = `${SITE}/`;
-  version = '1.0.3';
+  version = '1.0.5';
 
   private async fetchHtml(
     url: string,
@@ -41,6 +45,51 @@ class RanahNovelPlugin implements Plugin.PluginBase {
     assertNoChallenge(html, url, res.url);
     checkResponse(res, options);
     return html;
+  }
+
+  /** Fetch chapter content from the site's MTL (machine translation) JSON endpoint. */
+  private async fetchChapterContent(
+    chapterPath: string,
+  ): Promise<string | undefined> {
+    // First get the chapter page to extract the MTL/source URLs with tokens
+    const html = await this.fetchHtml(`${SITE}/${chapterPath}`);
+    const $ = parseHTML(html);
+
+    const mtlUrl = $('#chapter-mtl-content').attr('data-mtl-url');
+    const sourceUrl = $('#lang-switch').attr('data-source-url');
+
+    // Prefer MTL (Indonesian machine translation)
+    if (mtlUrl) {
+      try {
+        const res = await fetchApi(`${SITE}${mtlUrl}`);
+        checkResponse(res);
+        const data = JSON.parse(await res.text());
+        if (data.paragraphs?.length) {
+          return data.paragraphs.map(cleanMtlText).join('\n\n');
+        }
+      } catch {
+        // fall through to source
+      }
+    }
+
+    // Fallback to English source
+    if (sourceUrl) {
+      try {
+        const res = await fetchApi(`${SITE}${sourceUrl}`);
+        checkResponse(res);
+        const data = JSON.parse(await res.text());
+        if (data.source_items?.length) {
+          return data.source_items
+            .filter((i: { kind: string; text: string }) => i.kind === 'text')
+            .map((i: { text: string }) => i.text)
+            .join('\n\n');
+        }
+      } catch {
+        // fall through
+      }
+    }
+
+    return undefined;
   }
 
   private parseNovelCards($: CheerioAPI): Plugin.NovelItem[] {
@@ -88,7 +137,8 @@ class RanahNovelPlugin implements Plugin.PluginBase {
     } else {
       base = SITE + (SORT_URLS[sort] || SORT_URLS['']);
     }
-    const url = page > 1 ? `${base}?page=${page}` : base;
+    const url =
+      page > 1 ? `${base}${base.includes('?') ? '&' : '?'}page=${page}` : base;
 
     const html = await this.fetchHtml(url);
     return this.parseNovelCards(parseHTML(html));
@@ -203,12 +253,35 @@ class RanahNovelPlugin implements Plugin.PluginBase {
   async parseChapter(chapterPath: string): Promise<string> {
     const path = chapterPath.replace(/^\/+/, '');
     const url = `${SITE}/${path}`;
+
+    // Try to fetch content from the MTL/source JSON endpoints first
+    const jsonContent = await this.fetchChapterContent(path);
+    if (jsonContent) {
+      // Wrap plain text paragraphs in <p> and sanitize for consistent output
+      const $json = parseHTML('<div></div>');
+      const jsonDiv = $json('div');
+      jsonContent
+        .split('\n\n')
+        .filter(Boolean)
+        .forEach(p => jsonDiv.append($json('<p>').text(p)));
+      const sanitized = sanitizeContent($json, jsonDiv, { baseUrl: url });
+      if (sanitized && !/belum punya terjemahan AI/i.test(sanitized)) {
+        return sanitized;
+      }
+      // Fall through to HTML parsing if sanitization fails
+    }
+
+    // Fallback: parse HTML (for chapters that have AI translation rendered server-side)
     const html = await this.fetchHtml(url, {
       notFoundCode: PluginError.ChapterNotFound,
     });
     const $ = parseHTML(html);
     const content = $('.chapter-content').first();
 
+    // Free chapters past the open window are time-locked behind a login.
+    if (!content.length && $('.wait-lock').length) {
+      throw createPluginError(PluginError.AuthRequired, { url });
+    }
     if (!content.length) {
       throw createPluginError(PluginError.EmptyContent, { url });
     }

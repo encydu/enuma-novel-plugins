@@ -1,12 +1,15 @@
-import { fetchApi } from '@libs/fetch';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { sanitizeHtml } from '@libs/sanitize';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import {
   PluginError,
+  assertNoChallenge,
   checkResponse,
   createPluginError,
+  isChallengeHtml,
+  type PluginErrorCode,
 } from '@libs/pluginError';
 
 const SITE = 'https://archtranslation.com';
@@ -54,6 +57,12 @@ type ApiChapterDetail = ApiChapter & {
   content?: string;
 };
 
+// Cloudflare treats the app's default WebView UA more harshly than a
+// regular Chrome Android UA, so the hidden WebView presents the latter.
+const WEBVIEW_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
 const PAGE_SIZE = 24;
 
 class ArchivesNovelPlugin implements Plugin.PluginBase {
@@ -61,14 +70,57 @@ class ArchivesNovelPlugin implements Plugin.PluginBase {
   name = 'Archives Novel';
   icon = 'src/id/archtranslation/icon.png?v=4';
   site = `${SITE}/`;
-  version = '1.0.1';
+  version = '1.0.2';
 
   private catalogCache?: Promise<ApiNovel[]>;
 
+  private async fetchHtml(
+    url: string,
+    options?: { search?: boolean; notFoundCode?: PluginErrorCode },
+  ): Promise<string> {
+    try {
+      const result = await fetchApi(url);
+      const body = await result.text();
+      assertNoChallenge(body, url, result.url);
+      checkResponse(result, options);
+      return body;
+    } catch (error) {
+      const code = (error as { code?: PluginErrorCode }).code;
+      if (code === PluginError.Captcha || code === PluginError.Cloudflare) {
+        const html = await this.fetchViaWebview(url);
+        if (html) {
+          assertNoChallenge(html, url, url);
+          return html;
+        }
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The hidden WebView never completes an interactive challenge on its own;
+   * once the user passes it once, the app shares those cookies with fetchApi.
+   */
+  private async fetchViaWebview(url: string): Promise<string | undefined> {
+    try {
+      const result = await fetchViaWebview(url, {
+        waitForSelector:
+          'body, .post-title, .novel-detail, #chapter-content, article',
+        timeoutMs: 45000,
+        settleMs: 2500,
+        userAgent: WEBVIEW_USER_AGENT,
+      });
+      if (result.html && !isChallengeHtml(result.html)) return result.html;
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async fetchJson<T>(url: string): Promise<T> {
-    const res = await fetchApi(url);
-    const text = await res.text();
-    checkResponse(res, { notFoundCode: PluginError.NotFound });
+    const text = await this.fetchHtml(url, {
+      notFoundCode: PluginError.NotFound,
+    });
     try {
       return JSON.parse(text) as T;
     } catch {

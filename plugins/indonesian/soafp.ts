@@ -1,5 +1,5 @@
 import { load as parseHTML } from 'cheerio';
-import { fetchApi } from '@libs/fetch';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { sanitizeContent } from '@libs/sanitize';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
@@ -9,6 +9,8 @@ import {
   checkResponse,
   createPluginError,
   PluginError,
+  isChallengeHtml,
+  type PluginErrorCode,
 } from '@libs/pluginError';
 
 const SITE = 'https://soafp.com';
@@ -18,6 +20,12 @@ const HEADERS = {
   'User-Agent':
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36',
 };
+
+// Cloudflare treats the app's default WebView UA more harshly than a
+// regular Chrome Android UA, so the hidden WebView presents the latter.
+const WEBVIEW_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 type WpNovel = {
   id: number;
@@ -66,7 +74,7 @@ class SoafpPlugin implements Plugin.PluginBase {
   // Query keeps the icon URL stable per artwork: the app caches bitmaps by URL.
   icon = 'src/id/soafp/icon.png?v=4';
   site = SITE;
-  version = '1.0.2';
+  version = '1.0.3';
 
   filters = {
     sort: {
@@ -82,23 +90,94 @@ class SoafpPlugin implements Plugin.PluginBase {
   } satisfies Filters;
 
   private async fetchJson<T>(url: string): Promise<T> {
-    const res = await fetchApi(url, { headers: HEADERS });
-    checkResponse(res);
-    const text = await res.text();
-    assertNoChallenge(text);
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      throw createPluginError(PluginError.InvalidResponse, { url });
-    }
+    return this.fetchWithRetry(url, async u => {
+      const res = await fetchApi(u, { headers: HEADERS });
+      const text = await res.text();
+      assertNoChallenge(text);
+      checkResponse(res);
+      try {
+        return JSON.parse(text) as T;
+      } catch {
+        throw createPluginError(PluginError.InvalidResponse, { url: u });
+      }
+    }, false); // No WebView fallback for JSON endpoints
   }
 
   private async fetchHtml(url: string): Promise<string> {
-    const res = await fetchApi(url, { headers: HEADERS });
-    checkResponse(res);
-    const text = await res.text();
-    assertNoChallenge(text);
-    return text;
+    return this.fetchWithRetry(url, async u => {
+      const res = await fetchApi(u, { headers: HEADERS });
+      const text = await res.text();
+      assertNoChallenge(text);
+      checkResponse(res);
+      return text;
+    }, true); // WebView fallback for HTML endpoints
+  }
+
+  /**
+   * Fetch with retry on 429/5xx and optional WebView fallback for Cloudflare challenges.
+   * @param allowWebview Whether to attempt WebView fallback on Cloudflare/Captcha (HTML endpoints only)
+   */
+  private async fetchWithRetry<T>(
+    url: string,
+    fetcher: (u: string) => Promise<T>,
+    allowWebview = false,
+    maxRetries = 3,
+  ): Promise<T> {
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        return await fetcher(url);
+      } catch (error) {
+        const code = (error as { code?: PluginErrorCode }).code;
+        const status = (error as { status?: number }).status;
+
+        // Retry on rate limit (429) or server errors (5xx)
+        if (
+          (status === 429 || (status && status >= 500 && status < 600)) &&
+          attempt < maxRetries
+        ) {
+          const delay = Math.min(1000 * Math.pow(2, attempt - 1), 8000);
+          await new Promise(r => setTimeout(r, delay));
+          continue;
+        }
+
+        // WebView fallback for Cloudflare/Captcha (HTML endpoints only)
+        if (
+          allowWebview &&
+          (code === PluginError.Captcha || code === PluginError.Cloudflare) &&
+          attempt === maxRetries
+        ) {
+          const html = await this.fetchViaWebview(url);
+          if (html) {
+            assertNoChallenge(html, url, url);
+            return html as T;
+          }
+        }
+
+        throw error;
+      }
+    }
+    // Should not reach here
+    throw createPluginError(PluginError.NetworkError, { url });
+  }
+
+  /**
+   * The hidden WebView never completes an interactive challenge on its own;
+   * once the user passes it once, the app shares those cookies with fetchApi.
+   */
+  private async fetchViaWebview(url: string): Promise<string | undefined> {
+    try {
+      const result = await fetchViaWebview(url, {
+        waitForSelector:
+          'body, .entry-title, .novel-chapter-list, .entry-content.chapter-content',
+        timeoutMs: 45000,
+        settleMs: 2500,
+        userAgent: WEBVIEW_USER_AGENT,
+      });
+      if (result.html && !isChallengeHtml(result.html)) return result.html;
+      return undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async popularNovels(
@@ -110,9 +189,10 @@ class SoafpPlugin implements Plugin.PluginBase {
   ): Promise<Plugin.NovelItem[]> {
     const sort = showLatestNovels ? 'date' : filters?.sort?.value || 'date';
     const orderby = sort === 'title' ? 'title' : sort === 'id' ? 'id' : 'date';
+    const order = sort === 'title' ? 'asc' : 'desc';
     const url =
       `${SITE}/wp-json/wp/v2/novel?per_page=${PER_PAGE}&page=${pageNo}` +
-      `&orderby=${orderby}&order=desc` +
+      `&orderby=${orderby}&order=${order}` +
       `&_fields=id,slug,link,title,featured_img,genres,tags,statuses,date`;
     const novels = await this.fetchJson<WpNovel[]>(url);
     return toItems(novels);
