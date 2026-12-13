@@ -37,7 +37,8 @@ type NovelDetail = {
 
 type ChapterEntry = {
   title: string;
-  index: number;
+  index?: number;
+  id?: number;
 };
 
 type ChapterContent = {
@@ -52,7 +53,7 @@ class NovelBinPlugin implements Plugin.PluginBase {
   name = 'Novel Bin';
   icon = 'src/en/novelbin/icon.png';
   site = 'https://novelbin.xyz/';
-  version = '3.0.2';
+  version = '3.0.3';
 
   // The site's JSON lives on BunnyCDN, which requires the site's Origin header.
   apiBase = 'https://boxnovela.b-cdn.net/';
@@ -252,11 +253,15 @@ class NovelBinPlugin implements Plugin.PluginBase {
 
     const chapters = await this.getChapterList(detail.id);
     novel.chapters = chapters
-      .sort((a, b) => a.index - b.index)
+      .map((chapter, i) => ({
+        title: chapter.title,
+        idx: chapter.index ?? chapter.id ?? i,
+      }))
+      .sort((a, b) => a.idx - b.idx)
       .map(chapter => ({
         name: chapter.title,
-        path: `read/${slug}/chapter-${chapter.index + 1}`,
-        chapterNumber: chapter.index + 1,
+        path: `read/${slug}/chapter-${chapter.idx + 1}`,
+        chapterNumber: chapter.idx + 1,
       }));
 
     return novel;
@@ -275,20 +280,26 @@ class NovelBinPlugin implements Plugin.PluginBase {
         .replace(/^-+|-+$/g, '');
     const chapters = await this.getChapterList(novelId);
 
-    const bySlug = chapters.find(
+    const bySlugIdx = chapters.findIndex(
       chapter => toSlug(chapter.title) === chapterSlug,
     );
-    if (bySlug) return bySlug.index;
+    if (bySlugIdx !== -1) {
+      const c = chapters[bySlugIdx];
+      return c.index ?? c.id ?? bySlugIdx;
+    }
 
     const chapterNumber = chapterSlug.match(/^chapter-(\d+)/)?.[1];
-    const byNumber = chapterNumber
-      ? chapters.find(
+    const byNumberIdx = chapterNumber
+      ? chapters.findIndex(
           chapter =>
             toSlug(chapter.title).match(/^chapter-(\d+)/)?.[1] ===
             chapterNumber,
         )
-      : undefined;
-    if (byNumber) return byNumber.index;
+      : -1;
+    if (byNumberIdx !== -1) {
+      const c = chapters[byNumberIdx];
+      return c.index ?? c.id ?? byNumberIdx;
+    }
 
     throw new Error(
       'Chapter not found, refresh the novel to load its current chapter list.',
