@@ -102,6 +102,11 @@ class WTRLAB implements Plugin.PluginBase {
     },
   };
 
+  cachedBuildId?: string;
+  cachedEncKey?: string;
+  cachedSessionState?: string;
+  cachedSessionCookie?: string;
+
   /** Full Cookie header value supplied by the user in plugin settings. */
   get sessionCookie(): string {
     return (storage.get<string>('sessionCookie') || '').trim();
@@ -416,19 +421,40 @@ class WTRLAB implements Plugin.PluginBase {
 
       return novels;
     } else {
-      const finderPage = await this.fetchSite(
-        this.site + 'en/novel-finder',
-      ).then(res => res.text());
-      const finderCheerio = parseHTML(finderPage);
-      const nextData = finderCheerio('#__NEXT_DATA__').html();
-      if (!nextData) {
-        throw new Error('Could not find __NEXT_DATA__ on novel finder page');
+      let buildId =
+        this.cachedBuildId || storage.get<string>('wtr_build_id') || '';
+      const fetchFinderBuildId = async (): Promise<string> => {
+        const finderPage = await this.fetchSite(
+          this.site + 'en/novel-finder',
+        ).then(res => res.text());
+        const finderCheerio = parseHTML(finderPage);
+        const nextData = finderCheerio('#__NEXT_DATA__').html();
+        if (!nextData) {
+          throw new Error('Could not find __NEXT_DATA__ on novel finder page');
+        }
+        const id = JSON.parse(nextData).buildId as string;
+        this.cachedBuildId = id;
+        storage.set('wtr_build_id', id);
+        return id;
+      };
+
+      if (!buildId) {
+        buildId = await fetchFinderBuildId();
       }
-      const buildId = JSON.parse(nextData).buildId;
 
       link = `${this.site}_next/data/${buildId}/en/novel-finder.json?${params.toString()}`;
-
-      const response = await this.fetchSite(link);
+      let response: Response;
+      try {
+        response = await this.fetchSite(link);
+      } catch (err: any) {
+        if (err?.status === 404) {
+          buildId = await fetchFinderBuildId();
+          link = `${this.site}_next/data/${buildId}/en/novel-finder.json?${params.toString()}`;
+          response = await this.fetchSite(link);
+        } else {
+          throw err;
+        }
+      }
       const json = await response.json();
       const seenIds = new Set();
 
@@ -646,7 +672,7 @@ class WTRLAB implements Plugin.PluginBase {
 
     if (rawId && slug) {
       try {
-        chapters = await this.fetchAllChapters(rawId, slug);
+        chapters = await this.fetchAllChapters(rawId, slug, chapterCount);
       } catch (error) {
         if (String(error).includes('Cloudflare protection')) throw error;
         console.error('Failed to fetch chapters via API:', error);
@@ -730,10 +756,6 @@ class WTRLAB implements Plugin.PluginBase {
     const searchKey = 'TextEncoder().encode("';
 
     const URLs: string[] = [];
-    let code: string | undefined;
-    let index = -1;
-
-    // Find URL with API Key
     const scripts = $('head').find('script').toArray();
     for (const el of scripts) {
       const src = $(el).attr('src');
@@ -742,23 +764,30 @@ class WTRLAB implements Plugin.PluginBase {
       URLs.push(src);
     }
 
-    for (const src of URLs) {
-      // A failed script just moves on to the next one; a challenge won't pass.
-      const script = await fetchApi(`${this.site}${src}`);
-      this.assertNotChallenged(script);
-      const raw = await script.text();
-      index = raw.indexOf(searchKey);
-      if (index >= 0) {
-        code = raw;
-        break;
-      }
+    // Fetch script bundles in parallel batches instead of one by one
+    const batchSize = 6;
+    for (let i = 0; i < URLs.length; i += batchSize) {
+      const batch = URLs.slice(i, i + batchSize);
+      const results = await Promise.all(
+        batch.map(async src => {
+          try {
+            const script = await fetchApi(`${this.site}${src}`);
+            this.assertNotChallenged(script);
+            const raw = await script.text();
+            const idx = raw.indexOf(searchKey);
+            if (idx >= 0) {
+              return raw.substring(idx + 22, idx + 54);
+            }
+          } catch (e) {
+            if (String(e).includes('Cloudflare protection')) throw e;
+          }
+          return null;
+        }),
+      );
+      const found = results.find(k => k !== null);
+      if (found) return found;
     }
-    if (!code) {
-      throw new Error('Failed to find Encryption Key');
-    }
-    // Get right segment of code
-    const encKey = code.substring(index + 22, index + 54);
-    return encKey;
+    throw new Error('Failed to find Encryption Key');
   }
 
   async translate(data: string[]): Promise<string[]> {
@@ -908,11 +937,25 @@ class WTRLAB implements Plugin.PluginBase {
     }
 
     const showNotice = storage.get<boolean>('showModeNotice') !== false;
-    const cookieState = showNotice
-      ? await this.checkSession()
-      : cookie
+    let cookieState: string;
+    if (!showNotice) {
+      cookieState = cookie
         ? `session cookie sent (${cookie.length} chars)`
         : 'no session cookie set';
+    } else if (!usedType || !content || content.body === undefined) {
+      cookieState = await this.checkSession();
+      this.cachedSessionState = cookieState;
+      this.cachedSessionCookie = cookie;
+    } else if (
+      this.cachedSessionState !== undefined &&
+      this.cachedSessionCookie === cookie
+    ) {
+      cookieState = this.cachedSessionState;
+    } else {
+      cookieState = await this.checkSession();
+      this.cachedSessionState = cookieState;
+      this.cachedSessionCookie = cookie;
+    }
 
     if (!usedType || !content || content.body === undefined) {
       const errorMsg =
@@ -952,13 +995,23 @@ class WTRLAB implements Plugin.PluginBase {
       chapterContent.toString().startsWith('arr:') ||
       chapterContent.toString().startsWith('str:')
     ) {
-      if (!loadedCheerio) {
-        const body = await this.fetchSite(url).then(res => res.text());
-
-        loadedCheerio = parseHTML(body);
+      const cachedKey =
+        this.cachedEncKey || storage.get<string>('wtr_enc_key') || '';
+      let decrypted: any = null;
+      if (cachedKey) {
+        decrypted = await this.decrypt(chapterContent, cachedKey);
       }
-      const encKey = await this.getKey(loadedCheerio);
-      chapterContent = await this.decrypt(chapterContent, encKey);
+      if (!decrypted || Object.prototype.hasOwnProperty.call(decrypted, 'error')) {
+        if (!loadedCheerio) {
+          const body = await this.fetchSite(url).then(res => res.text());
+          loadedCheerio = parseHTML(body);
+        }
+        const encKey = await this.getKey(loadedCheerio);
+        this.cachedEncKey = encKey;
+        storage.set('wtr_enc_key', encKey);
+        decrypted = await this.decrypt(chapterContent, encKey);
+      }
+      chapterContent = decrypted;
       if (Object.prototype.hasOwnProperty.call(chapterContent, 'error')) {
         htmlString += `<p>${chapterContent.error.toString()}</p>`;
         return htmlString;
@@ -1055,15 +1108,23 @@ class WTRLAB implements Plugin.PluginBase {
   async fetchAllChapters(
     rawId: number,
     slug: string,
+    expectedTotal: number = 0,
   ): Promise<Plugin.ChapterItem[]> {
-    const allChapters: Plugin.ChapterItem[] = [];
     const batchSize = 500;
-    let start = 1;
-    let hasMore = true;
+    const mapBatch = (chapters: ApiChapter[]): Plugin.ChapterItem[] =>
+      chapters.map((apiChapter: ApiChapter) => ({
+        name: resolveTokens(
+          apiChapter.title || apiChapter.name || `Chapter ${apiChapter.order}`,
+        ),
+        path: `${this.sourceLang}serie-${rawId}/${slug}/chapter-${apiChapter.order}`,
+        releaseTime: apiChapter.updated_at?.substring(0, 10),
+        chapterNumber: apiChapter.order,
+      }));
 
-    while (hasMore) {
-      const end = start + batchSize - 1;
-
+    const fetchBatch = async (
+      start: number,
+      end: number,
+    ): Promise<Plugin.ChapterItem[]> => {
       try {
         const response = await this.fetchSite(
           `${this.site}api/chapters/${rawId}?start=${start}&end=${end}`,
@@ -1073,42 +1134,52 @@ class WTRLAB implements Plugin.PluginBase {
             },
           },
         );
-
         const data = await response.json();
         const chapters = data.chapters ?? data.data?.chapters ?? [];
-
-        if (!Array.isArray(chapters) || chapters.length === 0) {
-          hasMore = false;
-          break;
-        }
-
-        const batchChapters: Plugin.ChapterItem[] = chapters.map(
-          (apiChapter: ApiChapter) => ({
-            name: resolveTokens(
-              apiChapter.title ||
-                apiChapter.name ||
-                `Chapter ${apiChapter.order}`,
-            ),
-            path: `${this.sourceLang}serie-${rawId}/${slug}/chapter-${apiChapter.order}`,
-            releaseTime: apiChapter.updated_at?.substring(0, 10),
-            chapterNumber: apiChapter.order,
-          }),
-        );
-
-        allChapters.push(...batchChapters);
-
-        if (chapters.length < batchSize) {
-          hasMore = false;
-          break;
-        }
-
-        start += batchSize;
+        if (!Array.isArray(chapters) || chapters.length === 0) return [];
+        return mapBatch(chapters);
       } catch (error) {
         if (String(error).includes('Cloudflare protection')) throw error;
         console.error(`Failed to fetch chapters ${start}-${end}:`, error);
+        return [];
+      }
+    };
+
+    const allChapters: Plugin.ChapterItem[] = [];
+    if (expectedTotal > batchSize) {
+      const ranges: Array<[number, number]> = [];
+      for (let start = 1; start <= expectedTotal; start += batchSize) {
+        ranges.push([start, start + batchSize - 1]);
+      }
+      const concurrency = 4;
+      for (let i = 0; i < ranges.length; i += concurrency) {
+        const chunk = ranges.slice(i, i + concurrency);
+        const results = await Promise.all(
+          chunk.map(([s, e]) => fetchBatch(s, e)),
+        );
+        for (const r of results) allChapters.push(...r);
+      }
+      return allChapters.sort(
+        (a, b) => (a.chapterNumber || 0) - (b.chapterNumber || 0),
+      );
+    }
+
+    let start = 1;
+    let hasMore = true;
+
+    while (hasMore) {
+      const end = start + batchSize - 1;
+      const batchChapters = await fetchBatch(start, end);
+      if (batchChapters.length === 0) {
         hasMore = false;
         break;
       }
+      allChapters.push(...batchChapters);
+      if (batchChapters.length < batchSize) {
+        hasMore = false;
+        break;
+      }
+      start += batchSize;
     }
 
     return allChapters.sort(
