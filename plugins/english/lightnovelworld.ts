@@ -1,367 +1,178 @@
-import { fetchText, fetchApi } from '@libs/fetch';
-import { load as loadCheerio } from 'cheerio';
-import { Plugin } from '@/types/plugin';
-import { NovelStatus } from '@libs/novelStatus';
+import { fetchText } from '@libs/fetch';
 import { FilterTypes, Filters } from '@libs/filterInputs';
-
-const STATUS_MAP: Record<string, string> = {
-    'ongoing': NovelStatus.Ongoing,
-    'completed': NovelStatus.Completed,
-    'complete': NovelStatus.Completed,
-    'hiatus': NovelStatus.OnHiatus,
-    'paused': NovelStatus.OnHiatus,
-};
-
-type SearchResult = {
-    title?: string;
-    cover_path?: string;
-    slug?: string;
-};
+import { NovelStatus } from '@libs/novelStatus';
+import { Plugin } from '@/types/plugin';
+import { load as parseHTML } from 'cheerio';
 
 export class LightNovelWorldPlugin implements Plugin.PluginBase {
-    id = "lightnovelworld";
-    name = "LightNovelWorld";
-    icon = "src/en/lightnovelworld/icon.png";
-    site = "https://lightnovelworld.org/";
-    version = "1.0.2";
+  id = 'lightnovelworld';
+  name = 'LightNovelWorld';
+  icon = 'src/en/lightnovelworld/icon.png';
+  site = 'https://lightnovelworld.net/';
+  version = '2.0.0';
 
-    filters = {
-        sort: {
-            label: 'Sort By',
-            value: 'rank',
-            options: [
-                { label: 'Rank', value: 'rank' },
-                { label: 'Popular', value: 'popular' },
-                { label: 'Rating', value: 'rating' },
-                { label: 'Bookmarks', value: 'bookmarks' },
-                { label: 'Views', value: 'views' },
-                { label: 'Chapters', value: 'chapters' },
-                { label: 'New', value: 'new' },
-            ],
-            type: FilterTypes.Picker,
-        },
-        order: {
-            label: 'Order',
-            value: 'desc',
-            options: [
-                { label: 'Descending', value: 'desc' },
-                { label: 'Ascending', value: 'asc' },
-            ],
-            type: FilterTypes.Picker,
-        },
-        status: {
-            label: 'Status',
-            value: [],
-            options: [
-                { label: 'Ongoing', value: 'ongoing' },
-                { label: 'Completed', value: 'completed' },
-                { label: 'Hiatus', value: 'hiatus' },
-            ],
-            type: FilterTypes.CheckboxGroup,
-        },
-        genre_logic: {
-            label: 'Genre Logic',
-            value: 'AND',
-            options: [
-                { label: 'AND', value: 'AND' },
-                { label: 'OR', value: 'OR' },
-            ],
-            type: FilterTypes.Picker,
-        },
-        genres: {
-            label: 'Genres',
-            value: { include: [], exclude: [] },
-            options: [
-                { label: 'Action', value: 'Action' },
-                { label: 'Adult', value: 'Adult' },
-                { label: 'Adventure', value: 'Adventure' },
-                { label: 'Comedy', value: 'Comedy' },
-                { label: 'Drama', value: 'Drama' },
-                { label: 'Eastern', value: 'Eastern' },
-                { label: 'Ecchi', value: 'Ecchi' },
-                { label: 'Fan-Fiction', value: 'Fan-Fiction' },
-                { label: 'Fantasy', value: 'Fantasy' },
-                { label: 'Game', value: 'Game' },
-                { label: 'Gender-Bender', value: 'Gender-Bender' },
-                { label: 'Harem', value: 'Harem' },
-                { label: 'Historical', value: 'Historical' },
-                { label: 'Horror', value: 'Horror' },
-                { label: 'Isekai', value: 'Isekai' },
-                { label: 'Josei', value: 'Josei' },
-                { label: 'LGBT+', value: 'LGBT+' },
-                { label: 'Magic', value: 'Magic' },
-                { label: 'Magical Realism', value: 'Magical-Realism' },
-                { label: 'Martial Arts', value: 'Martial-Arts' },
-                { label: 'Mature', value: 'Mature' },
-                { label: 'Mecha', value: 'Mecha' },
-                { label: 'Mystery', value: 'Mystery' },
-                { label: 'Psychological', value: 'Psychological' },
-                { label: 'Romance', value: 'Romance' },
-                { label: 'School-Life', value: 'School-Life' },
-                { label: 'Sci-Fi', value: 'Sci-Fi' },
-                { label: 'Seinen', value: 'Seinen' },
-                { label: 'Shoujo', value: 'Shoujo' },
-                { label: 'Shounen', value: 'Shounen' },
-                { label: 'Slice of Life', value: 'Slice-of-Life' },
-                { label: 'Sports', value: 'Sports' },
-                { label: 'Supernatural', value: 'Supernatural' },
-                { label: 'Thriller', value: 'Thriller' },
-                { label: 'Tragedy', value: 'Tragedy' },
-                { label: 'Wuxia', value: 'Wuxia' },
-                { label: 'Xianxia', value: 'Xianxia' },
-                { label: 'Xuanhuan', value: 'Xuanhuan' },
-                { label: 'Yaoi', value: 'Yaoi' },
-                { label: 'Yuri', value: 'Yuri' },
-            ],
-            type: FilterTypes.ExcludableCheckboxGroup,
-        },
-        tags_include: {
-            label: 'Include Tags',
-            value: '',
-            type: FilterTypes.TextInput,
-        },
-        tags_exclude: {
-            label: 'Exclude Tags',
-            value: '',
-            type: FilterTypes.TextInput,
-        },
-        chapter_range: {
-            label: 'Chapter Count',
-            value: 'all',
-            options: [
-                { label: 'All', value: 'all' },
-                { label: '<50', value: '<50' },
-                { label: '50-100', value: '50-100' },
-                { label: '100-500', value: '100-500' },
-                { label: '500-1000', value: '500-1000' },
-                { label: '>1000', value: '>1000' },
-            ],
-            type: FilterTypes.Picker,
-        },
-    } satisfies Filters;
+  filters = {
+    order: {
+      label: 'Sort By',
+      value: 'popular',
+      options: [
+        { label: 'Popular', value: 'popular' },
+        { label: 'Latest Update', value: 'update' },
+        { label: 'New', value: 'latest' },
+        { label: 'A-Z', value: 'title' },
+        { label: 'Rating', value: 'rating' },
+      ],
+      type: FilterTypes.Picker,
+    },
+    status: {
+      label: 'Status',
+      value: '',
+      options: [
+        { label: 'All', value: '' },
+        { label: 'Ongoing', value: 'ongoing' },
+        { label: 'Completed', value: 'completed' },
+        { label: 'Hiatus', value: 'hiatus' },
+      ],
+      type: FilterTypes.Picker,
+    },
+  } satisfies Filters;
 
-    async popularNovels(
-        pageNo: number,
-        {
-            showLatestNovels,
-            filters,
-        }: Plugin.PopularNovelsOptions<typeof this.filters>,
-    ): Promise<Plugin.NovelItem[]> {
-        const params = new URLSearchParams();
+  private toPath(href?: string): string {
+    if (!href) return '';
+    return href
+      .replace(/^https?:\/\/[^/]+/i, '')
+      .replace(/^\/+/, '');
+  }
 
-        for (const genre of filters.genres.value.include ?? []) {
-            params.append('genres_include', genre);
-        }
-        for (const genre of filters.genres.value.exclude ?? []) {
-            params.append('genres_exclude', genre);
-        }
+  private parseCards(html: string): Plugin.NovelItem[] {
+    const $ = parseHTML(html);
+    const novels: Plugin.NovelItem[] = [];
+    $('.listupd article.maindet').each((_, el) => {
+      const card = $(el);
+      const link = card.find('h2 a, .mdinfo a, a').first();
+      const path = this.toPath(link.attr('href'));
+      const name =
+        link.attr('title')?.trim() ||
+        card.find('h2').first().text().trim() ||
+        link.text().trim();
+      const img = card.find('img').first();
+      const cover =
+        img.attr('data-src') || img.attr('data-lazy-src') || img.attr('src') || '';
+      if (name && path) {
+        novels.push({ name, path, cover });
+      }
+    });
+    return novels;
+  }
 
-        if (filters.genre_logic.value !== 'AND') {
-            params.set('genre_logic', filters.genre_logic.value);
-        }
-
-        if (filters.tags_include.value) {
-            params.set('tags_include', filters.tags_include.value);
-        }
-        if (filters.tags_exclude.value) {
-            params.set('tags_exclude', filters.tags_exclude.value);
-        }
-
-        if (filters.chapter_range.value !== 'all') {
-            params.set('chapter_range', filters.chapter_range.value);
-        }
-
-        for (const s of filters.status.value) {
-            params.append('status', s);
-        }
-
-        if (showLatestNovels) {
-            params.set('sort', 'new');
-        } else if (filters.sort.value !== 'rank') {
-            params.set('sort', filters.sort.value);
-        }
-
-        if (filters.order.value !== 'asc') {
-            params.set('order', filters.order.value);
-        }
-
-        if (pageNo > 1) {
-            params.set('page', pageNo.toString());
-        }
-
-        const url = `${this.site}advanced-search/?${params.toString()}`;
-        const html = await fetchText(url);
-        return this.parseNovelList(html);
+  async popularNovels(
+    pageNo: number,
+    { showLatestNovels, filters }: Plugin.PopularNovelsOptions<typeof this.filters>,
+  ): Promise<Plugin.NovelItem[]> {
+    const params = new URLSearchParams();
+    params.set('page', String(pageNo));
+    const order = showLatestNovels ? 'update' : filters?.order?.value || 'popular';
+    params.set('order', order);
+    if (filters?.status?.value) {
+      params.set('status', filters.status.value);
     }
+    const url = `${this.site}novel/?${params.toString()}`;
+    const html = await fetchText(url);
+    return this.parseCards(html);
+  }
 
-    async fetchAllChapters(slug: string): Promise<Plugin.ChapterItem[]> {
-        const LIMIT = 500;
-        const apiBase = `${this.site}api/novel/${slug}/chapters/?limit=${LIMIT}`;
+  async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
+    const cleanPath = this.toPath(novelPath);
+    const html = await fetchText(`${this.site}${cleanPath}`);
+    const $ = parseHTML(html);
 
-        const firstRes = await fetchApi(`${apiBase}&offset=0`);
-        if (!firstRes.ok) {
-            throw new Error(
-                `Failed to fetch chapters (HTTP ${firstRes.status})`,
-            );
-        }
-        const firstJson = (await firstRes.json()) as {
-            chapters: { number: number; title: string }[];
-            total_chapters: number;
-        };
+    const name = $('h1.entry-title').first().text().trim() || 'Untitled';
+    const coverEl = $('.sertothumb img, img.ts-post-image, .thumbook img').first();
+    const cover =
+      coverEl.attr('data-src') ||
+      coverEl.attr('data-lazy-src') ||
+      coverEl.attr('src') ||
+      '';
 
-        const total = firstJson.total_chapters;
-        const offsets: number[] = [];
-        for (let offset = LIMIT; offset < total; offset += LIMIT) {
-            offsets.push(offset);
-        }
+    const genres = $('.sertogenre a, .mgen a')
+      .map((_, el) => $(el).text().trim())
+      .get()
+      .filter(Boolean)
+      .join(', ');
 
-        const remainingResults = await Promise.all(
-            offsets.map(async (offset) => {
-                const res = await fetchApi(`${apiBase}&offset=${offset}`);
-                if (!res.ok) {
-                    throw new Error(
-                        `Failed to fetch chapters page ${offset} (HTTP ${res.status})`,
-                    );
-                }
-                const json = (await res.json()) as {
-                    chapters: { number: number; title: string }[];
-                };
-                return json.chapters || [];
-            })
-        );
+    const summary = $('.entry-content p')
+      .map((_, el) => $(el).text().trim())
+      .get()
+      .filter(Boolean)
+      .join('\n\n');
 
-        const rawChapters = [
-            ...(firstJson.chapters || []),
-            ...remainingResults.flat(),
-        ];
+    let author = '';
+    $('.serl').each((_, el) => {
+      const label = $(el).find('.sername').text().trim().toLowerCase();
+      if (label.includes('author')) {
+        author = $(el).find('.serval').text().trim();
+      }
+    });
 
-        return rawChapters
-            .map((ch) => ({
-                name: (ch.title || `Chapter ${ch.number}`).trim(),
-                path: `novel/${slug}/chapter/${ch.number}/`,
-                chapterNumber: ch.number,
-            }))
-            .sort((a, b) => (a.chapterNumber || 0) - (b.chapterNumber || 0));
-    }
+    const rawStatus = $('.sertostat span').first().text().trim().toLowerCase();
+    let status: string = NovelStatus.Unknown;
+    if (rawStatus.includes('completed')) status = NovelStatus.Completed;
+    else if (rawStatus.includes('ongoing')) status = NovelStatus.Ongoing;
+    else if (rawStatus.includes('hiatus')) status = NovelStatus.OnHiatus;
 
-    async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-        const html = await fetchText(`${this.site}${novelPath}`);
-        const $ = loadCheerio(html);
+    const chapters: Plugin.ChapterItem[] = [];
+    const items = $('.eplister li a').toArray().reverse();
+    items.forEach((el, idx) => {
+      const a = $(el);
+      const chPath = this.toPath(a.attr('href'));
+      if (!chPath) return;
+      const numText = a.find('.epl-num').text().trim();
+      const titleText = a.find('.epl-title').text().trim();
+      const chName = [numText, titleText].filter(Boolean).join(' - ') || a.text().trim();
+      const releaseTime = a.find('.epl-date').text().trim() || undefined;
+      const numMatch = numText.match(/Ch\.?\s*([\d.]+)/i);
+      const chapterNumber = numMatch ? parseFloat(numMatch[1]) : idx + 1;
+      chapters.push({
+        name: chName,
+        path: chPath,
+        releaseTime,
+        chapterNumber,
+      });
+    });
 
-        const title = $('.novel-title').text().trim() || 'Untitled Novel';
+    return {
+      path: cleanPath,
+      name,
+      cover,
+      author,
+      summary,
+      status,
+      genres,
+      chapters,
+    };
+  }
 
-        const $cover = $('.novel-cover');
-        const rawCover = $cover.attr('src') || '';
-        const cover = rawCover ? `${this.site}${rawCover.replace(/^\//, '')}` : '';
+  async parseChapter(chapterPath: string): Promise<string> {
+    const cleanPath = this.toPath(chapterPath);
+    const html = await fetchText(`${this.site}${cleanPath}`);
+    const $ = parseHTML(html);
+    const content = $('.epcontent').first();
+    content.find('script, style, ins, .ads, .code-block').remove();
+    return content.html()?.trim() || '';
+  }
 
-        const summary = $('.summary-content').text().trim();
-        const author = $('.author-link').text().trim() || 'Unknown Author';
-
-        const rawStatus = $('.status-badge').text().trim().toLowerCase();
-        const status = STATUS_MAP[rawStatus] || NovelStatus.Unknown;
-
-        const genres = $('.genre-tag').map((_, el) => $(el).text().trim()).get().join(', ');
-
-        const slug = novelPath.replace(/^\/?novel\/|\/$/g, '');
-        let chapters: Plugin.ChapterItem[] = [];
-
-        if (slug) {
-            chapters = await this.fetchAllChapters(slug);
-        }
-
-        return {
-            path: novelPath,
-            name: title,
-            cover,
-            summary,
-            author,
-            status,
-            genres,
-            chapters,
-        };
-    }
-
-    async parseChapter(chapterPath: string): Promise<string> {
-        const url = `${this.site}${chapterPath}`;
-        const res = await fetchApi(url);
-        if (!res.ok) {
-            throw new Error(`Could not load chapter (HTTP ${res.status})`);
-        }
-        const html = await res.text();
-        const $ = loadCheerio(html);
-
-        const container = $('#chapterText');
-        if (!container.length) {
-            throw new Error('Could not load chapter');
-        }
-
-        container
-            .find('script, style, ins, iframe, .ads, .ad-container, .watermark')
-            .remove();
-        container.find('[style]').removeAttr('style');
-
-        const content = container.html()?.trim() || '';
-        if (!content) {
-            throw new Error('Could not load chapter');
-        }
-        return content;
-    }
-
-    async searchNovels(
-        searchTerm: string,
-        pageNo: number
-    ): Promise<Plugin.NovelItem[]> {
-        if (!searchTerm?.trim() || pageNo > 1) return [];
-        const url = `${this.site}api/search/?q=${encodeURIComponent(searchTerm)}&search_type=title`;
-        try {
-            const res = await fetchApi(url);
-            const json = (await res.json()) as { novels?: SearchResult[] };
-            if (!json?.novels || !Array.isArray(json.novels)) {
-                return [];
-            }
-            return json.novels
-                .filter((item): item is SearchResult & { title: string; slug: string } => !!item.slug && !!item.title)
-                .map((item) => {
-                    const rawCover = item.cover_path || '';
-                    const cover = rawCover ? `${this.site}${rawCover.replace(/^\//, '')}` : '';
-                    return {
-                        name: item.title,
-                        cover,
-                        path: `novel/${item.slug}/`,
-                    };
-                });
-        } catch {
-            return [];
-        }
-    }
-
-    parseNovelList(html: string): Plugin.NovelItem[] {
-        const $ = loadCheerio(html);
-        const novels: Plugin.NovelItem[] = [];
-        const seen = new Set<string>();
-
-        $('.card-cover-link').each((_, el) => {
-            const item = $(el);
-            const rawPath = item.attr('href') || '';
-            if (!rawPath) return;
-
-            const rawCover = item.find('img');
-            const name = rawCover.attr('alt')?.trim() || '';
-            const imgEl = rawCover.attr('src') || '';
-
-            if (name && rawPath) {
-                let cleanPath = rawPath.replace(/^\//, '');
-                if (!cleanPath.endsWith('/')) cleanPath += '/';
-                if (seen.has(cleanPath)) return;
-                seen.add(cleanPath);
-
-                const cover = imgEl ? `${this.site}${imgEl.replace(/^\//, '')}` : '';
-                novels.push({ name, cover, path: cleanPath });
-            }
-        });
-
-        return novels;
-    }
+  async searchNovels(
+    searchTerm: string,
+    pageNo: number,
+  ): Promise<Plugin.NovelItem[]> {
+    const q = encodeURIComponent(searchTerm.trim());
+    const url =
+      pageNo <= 1
+        ? `${this.site}?s=${q}`
+        : `${this.site}page/${pageNo}/?s=${q}`;
+    const html = await fetchText(url);
+    return this.parseCards(html);
+  }
 }
 
 export default new LightNovelWorldPlugin();
