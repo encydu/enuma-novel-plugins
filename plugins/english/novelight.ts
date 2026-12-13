@@ -215,6 +215,11 @@ class Novelight implements Plugin.PagePlugin {
 
     const csrftoken = rawBody?.match(/window\.CSRF_TOKEN = "([^"]+)"/)?.[1];
     const chapterId = rawBody?.match(/const CHAPTER_ID = "([0-9]+)/)?.[1];
+    if (!chapterId) {
+      throw new Error(
+        'Chapter ini terkunci (berbayar) di Novelight. Login di WebView jika sudah membuka kuncinya.',
+      );
+    }
 
     let className;
     const body = await fetchApi(
@@ -230,13 +235,20 @@ class Novelight implements Plugin.PagePlugin {
     ).then(async r => {
       const res = await r.json();
       className = res.class;
-      return res.content;
+      return res.content || '';
     });
 
     const $ = parseHTML(body);
     $('script').remove();
-    $(`.${className} > *:not(br)`).after('<br>');
-    const chapterText = $('.' + className).html() || '';
+    if (className) {
+      $(`.${className} > *:not(br)`).after('<br>');
+    }
+    const chapterText = className ? $('.' + className).html() || '' : '';
+    if (!chapterText.trim()) {
+      throw new Error(
+        'Chapter ini terkunci (berbayar) di Novelight. Login di WebView jika sudah membuka kuncinya.',
+      );
+    }
 
     return chapterText.replace(
       /class="advertisment"/g,
